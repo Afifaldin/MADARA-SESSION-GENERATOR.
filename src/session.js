@@ -1,68 +1,475 @@
 
 'use strict';
+
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const pino = require('pino');
 const QRCode = require('qrcode');
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, BufferJSON } = require('@whiskeysockets/baileys');
+
+const {
+  default: makeWASocket,
+  useMultiFileAuthState,
+  DisconnectReason,
+  BufferJSON
+} = require('@whiskeysockets/baileys');
 
 const ROOT = path.resolve(__dirname, '..');
 const STORE = path.join(ROOT, 'sessions');
-const TTL = Math.max(60_000, Number(process.env.SESSION_TTL_MS) || 600_000);
+
+const TTL = Math.max(
+  60_000,
+  Number(process.env.SESSION_TTL_MS) || 600_000
+);
+
+const PAIR_DELAY = Math.max(
+  1000,
+  Number(process.env.PAIR_DELAY_MS) || 2500
+);
+
 const jobs = new Map();
 const activeNumbers = new Map();
-const logger = pino({ level: process.env.LOG_LEVEL || 'silent' });
 
-function id() { return crypto.randomBytes(12).toString('hex'); }
-function token() { return crypto.randomBytes(32).toString('hex'); }
-function ensureStore() { fs.mkdirSync(STORE, { recursive: true, mode: 0o700 }); try { fs.chmodSync(STORE, 0o700); } catch {} }
+const logger = pino({
+  level: process.env.LOG_LEVEL || 'silent'
+});
+
+// ==============================
+// Helpers
+// ==============================
+
+function id() {
+  return crypto.randomBytes(12).toString('hex');
+}
+
+function token() {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function ensureStore() {
+  fs.mkdirSync(STORE, {
+    recursive: true,
+    mode: 0o700
+  });
+
+  try {
+    fs.chmodSync(STORE, 0o700);
+  } catch {}
+}
+
 function cleanNumber(raw) {
   const number = String(raw ?? '').replace(/[^0-9]/g, '');
-  if (number.length < 8 || number.length > 15 || number.startsWith('0')) throw new Error('أدخل رقم واتساب مع مفتاح الدولة، بدون + أو صفر البداية المحلي.');
+
+  if (
+    number.length < 8 ||
+    number.length > 15 ||
+    number.startsWith('0')
+  ) {
+    throw new Error(
+      'أدخل رقم واتساب مع مفتاح الدولة، بدون + أو صفر البداية المحلي.'
+    );
+  }
+
   return number;
 }
-function findJob(jobId) { const j = jobs.get(String(jobId)); if (!j || j.expiresAt <= Date.now()) return null; return j; }
-function publicJob(j) { return { id: j.id, mode: j.mode, status: j.status, code: j.code || undefined, qr: j.qr || undefined, error: j.error || undefined, expiresAt: j.expiresAt }; }
-function authorizeDownload(j, supplied) { return !!j && j.status === 'paired' && !j.downloaded && typeof supplied === 'string' && crypto.timingSafeEqual(Buffer.from(j.token), Buffer.from(supplied)); }
-async function getCredentials(j) { if (!j || !j.authState?.creds) return null; return JSON.stringify(j.authState.creds, BufferJSON.replacer, 2); }
-async function finishDownload(j) { if (!j || j.downloaded) return; j.downloaded = true; await destroyJob(j, 'downloaded'); }
-async function destroyJob(j, reason) {
-  if (!j || j.closed) return; j.closed = true; clearTimeout(j.expiryTimer);
-  if (j.number) activeNumbers.delete(j.number);
-  try { if (j.sock) j.sock.end(undefined); } catch {}
-  try { if (j.dir && fs.existsSync(j.dir)) fs.rmSync(j.dir, { recursive: true, force: true }); } catch {}
-  jobs.delete(j.id);
+
+// ==============================
+// Job management
+// ==============================
+
+function findJob(jobId) {
+  const j = jobs.get(String(jobId));
+
+  if (!j || j.expiresAt <= Date.now()) {
+    return null;
+  }
+
+  return j;
 }
-async function createJob(mode, rawNumber) {
-  if (mode !== 'pair' && mode !== 'qr') throw new Error('نوع الطلب غير صالح');
-  const number = mode === 'pair' ? cleanNumber(rawNumber) : null;
-  if (number && activeNumbers.has(number)) throw new Error('هناك طلب ربط نشط لهذا الرقم. انتظر انتهاء الطلب الحالي.');
-  ensureStore();
-  const job = { id: id(), token: token(), mode, number, status: 'connecting', code: null, qr: null, error: null, expiresAt: Date.now() + TTL, downloaded: false, closed: false, sock: null, authState: null, dir: path.join(STORE, id()) };
-  fs.mkdirSync(job.dir, { recursive: true, mode: 0o700 });
-  jobs.set(job.id, job); if (number) activeNumbers.set(number, job.id);
-  job.expiryTimer = setTimeout(() => destroyJob(job, 'expired').catch(() => {}), TTL); job.expiryTimer.unref?.();
+
+function publicJob(j) {
+  return {
+    id: j.id,
+    mode: j.mode,
+    status: j.status,
+    code: j.code || undefined,
+    qr: j.qr || undefined,
+    error: j.error || undefined,
+    expiresAt: j.expiresAt
+  };
+}
+
+function authorizeDownload(j, supplied) {
+  if (
+    !j ||
+    j.status !== 'paired' ||
+    j.downloaded ||
+    typeof supplied !== 'string'
+  ) {
+    return false;
+  }
+
+  const a = Buffer.from(j.token);
+  const b = Buffer.from(supplied);
+
+  if (a.length !== b.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function getCredentials(j) {
+  if (!j || !j.authState?.creds) {
+    return null;
+  }
+
+  return JSON.stringify(
+    j.authState.creds,
+    BufferJSON.replacer,
+    2
+  );
+}
+
+async function finishDownload(j) {
+  if (!j || j.downloaded) return;
+
+  j.downloaded = true;
+
+  await destroyJob(j, 'downloaded');
+}
+
+// ==============================
+// Cleanup
+// ==============================
+
+async function destroyJob(j, reason) {
+  if (!j || j.closed) return;
+
+  j.closed = true;
+
+  clearTimeout(j.expiryTimer);
+  clearTimeout(j.pairTimer);
+
+  if (j.number) {
+    activeNumbers.delete(j.number);
+  }
+
   try {
-    const authState = await useMultiFileAuthState(job.dir); job.authState = authState;
-    const sock = makeWASocket({ auth: authState.state, logger, printQRInTerminal: false, browser: ['MADARA SESSION GENERATOR', 'Chrome', '1.0'], connectTimeoutMs: 60_000, defaultQueryTimeoutMs: 60_000, syncFullHistory: false, markOnlineOnConnect: false });
+    if (j.sock) {
+      j.sock.end(undefined);
+    }
+  } catch {}
+
+  try {
+    if (j.dir && fs.existsSync(j.dir)) {
+      fs.rmSync(j.dir, {
+        recursive: true,
+        force: true
+      });
+    }
+  } catch (e) {
+    logger.error(
+      { err: e, jobId: j.id },
+      'Session cleanup failed'
+    );
+  }
+
+  jobs.delete(j.id);
+
+  logger.info(
+    { jobId: j.id, reason },
+    'Session job destroyed'
+  );
+}
+
+// ==============================
+// Create session job
+// ==============================
+
+async function createJob(mode, rawNumber) {
+  if (mode !== 'pair' && mode !== 'qr') {
+    throw new Error('نوع الطلب غير صالح');
+  }
+
+  const number =
+    mode === 'pair'
+      ? cleanNumber(rawNumber)
+      : null;
+
+  if (number && activeNumbers.has(number)) {
+    throw new Error(
+      'هناك طلب ربط نشط لهذا الرقم. انتظر انتهاء الطلب الحالي.'
+    );
+  }
+
+  ensureStore();
+
+  const job = {
+    id: id(),
+    token: token(),
+
+    mode,
+    number,
+
+    status: 'connecting',
+
+    code: null,
+    qr: null,
+    error: null,
+
+    expiresAt: Date.now() + TTL,
+
+    downloaded: false,
+    closed: false,
+
+    sock: null,
+    authState: null,
+
+    pairTimer: null,
+    expiryTimer: null,
+
+    dir: path.join(STORE, id())
+  };
+
+  fs.mkdirSync(job.dir, {
+    recursive: true,
+    mode: 0o700
+  });
+
+  jobs.set(job.id, job);
+
+  if (number) {
+    activeNumbers.set(number, job.id);
+  }
+
+  job.expiryTimer = setTimeout(() => {
+    destroyJob(job, 'expired').catch(() => {});
+  }, TTL);
+
+  job.expiryTimer.unref?.();
+
+  try {
+    // ==========================
+    // Authentication
+    // ==========================
+
+    const authState = await useMultiFileAuthState(job.dir);
+
+    job.authState = authState;
+
+    // ==========================
+    // WhatsApp socket
+    // ==========================
+
+    const sock = makeWASocket({
+      auth: authState.state,
+
+      logger,
+
+      printQRInTerminal: false,
+
+      browser: [
+        'MADARA SESSION GENERATOR',
+        'Chrome',
+        '1.0'
+      ],
+
+      connectTimeoutMs: 60_000,
+      defaultQueryTimeoutMs: 60_000,
+
+      syncFullHistory: false,
+      markOnlineOnConnect: false
+    });
+
     job.sock = sock;
-    sock.ev.on('creds.update', authState.saveCreds);
+
+    // Save updated credentials
+    sock.ev.on(
+      'creds.update',
+      authState.saveCreds
+    );
+
+    // ==========================
+    // Pairing code
+    // ==========================
+
+    let pairingRequested = false;
+
+    async function requestCodeOnce() {
+      if (
+        pairingRequested ||
+        job.closed ||
+        job.status === 'paired' ||
+        mode !== 'pair'
+      ) {
+        return;
+      }
+
+      pairingRequested = true;
+
+      try {
+        const code = await sock.requestPairingCode(number);
+
+        if (job.closed || job.status === 'paired') {
+          return;
+        }
+
+        job.code = code;
+        job.status = 'waiting';
+        job.error = null;
+
+        logger.info(
+          { jobId: job.id },
+          'Pairing code generated'
+        );
+
+      } catch (e) {
+        if (job.closed) return;
+
+        job.status = 'error';
+        job.code = null;
+
+        job.error =
+          'تعذر طلب رمز الربط. حاول مرة أخرى بعد قليل.';
+
+        logger.error(
+          { err: e, jobId: job.id },
+          'Pairing code request failed'
+        );
+      }
+    }
+
+    // ==========================
+    // Connection events
+    // ==========================
+
     sock.ev.on('connection.update', async (update) => {
       if (job.closed) return;
-      if (update.qr && mode === 'qr') { try { job.qr = await QRCode.toDataURL(update.qr); job.status = 'waiting'; } catch (e) { job.error = 'تعذر توليد رمز QR'; job.status = 'error'; } }
-      if (update.connection === 'open') { job.status = 'paired'; job.code = null; job.qr = null; }
+
+      // QR mode
+      if (update.qr && mode === 'qr') {
+        try {
+          job.qr = await QRCode.toDataURL(update.qr);
+
+          if (!job.closed && job.status !== 'paired') {
+            job.status = 'waiting';
+            job.error = null;
+          }
+
+        } catch (e) {
+          if (!job.closed) {
+            job.status = 'error';
+            job.error = 'تعذر توليد رمز QR.';
+          }
+
+          logger.error(
+            { err: e, jobId: job.id },
+            'QR generation failed'
+          );
+        }
+      }
+
+      // Pair mode
+      if (
+        update.connection === 'connecting' &&
+        mode === 'pair'
+      ) {
+        if (!job.pairTimer && !pairingRequested) {
+          job.pairTimer = setTimeout(() => {
+            job.pairTimer = null;
+
+            requestCodeOnce().catch((e) => {
+              logger.error(
+                { err: e, jobId: job.id },
+                'Pair code task failed'
+              );
+            });
+          }, PAIR_DELAY);
+
+          job.pairTimer.unref?.();
+        }
+      }
+
+      // Connected
+      if (update.connection === 'open') {
+        clearTimeout(job.pairTimer);
+        job.pairTimer = null;
+
+        job.status = 'paired';
+        job.code = null;
+        job.qr = null;
+        job.error = null;
+
+        logger.info(
+          { jobId: job.id },
+          'WhatsApp connection opened'
+        );
+      }
+
+      // Disconnected
       if (update.connection === 'close') {
-        const code = update.lastDisconnect?.error?.output?.statusCode;
-        if (code !== DisconnectReason.loggedOut && !job.closed && job.status !== 'paired') { job.status = 'error'; job.error = 'انقطع الاتصال. أعد المحاولة.'; }
-        else if (code === DisconnectReason.loggedOut && job.status !== 'paired') { job.status = 'error'; job.error = 'تم رفض أو إنهاء الربط من واتساب.'; }
+        clearTimeout(job.pairTimer);
+        job.pairTimer = null;
+
+        const disconnectCode =
+          update.lastDisconnect?.error?.output?.statusCode;
+
+        if (!job.closed && job.status !== 'paired') {
+          job.status = 'error';
+          job.code = null;
+          job.qr = null;
+
+          if (
+            disconnectCode === DisconnectReason.loggedOut
+          ) {
+            job.error =
+              'تم إنهاء جلسة واتساب. حاول إنشاء جلسة جديدة.';
+          } else {
+            job.error =
+              'انقطع اتصال واتساب. حاول مرة أخرى.';
+          }
+        }
+
+        logger.error(
+          {
+            jobId: job.id,
+            disconnectCode
+          },
+          'WhatsApp connection closed'
+        );
       }
     });
-    if (mode === 'pair') {
-      job.code = await sock.requestPairingCode(number);
-      if (!job.closed && job.status !== 'paired') job.status = 'waiting';
-    }
+
+    // ==========================
+    // Return job
+    // ==========================
+
     return publicJob(job);
-  } catch (e) { await destroyJob(job, 'failed'); throw new Error(e?.message || 'تعذر إنشاء جلسة واتساب'); }
+
+  } catch (e) {
+    await destroyJob(job, 'failed');
+
+    logger.error(
+      { err: e },
+      'Failed to create WhatsApp session'
+    );
+
+    throw new Error(
+      e?.message || 'تعذر إنشاء جلسة واتساب'
+    );
+  }
 }
-module.exports = { createJob, findJob, publicJob, authorizeDownload, getCredentials, finishDownload };
+
+// ==============================
+// Exports
+// ==============================
+
+module.exports = {
+  createJob,
+  findJob,
+  publicJob,
+  authorizeDownload,
+  getCredentials,
+  finishDownload
+};
