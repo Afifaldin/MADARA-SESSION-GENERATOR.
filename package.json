@@ -1,13 +1,11 @@
 
 {
   "name": "madara-session-generator",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MADARA WhatsApp Session Generator",
   "main": "server.js",
   "type": "commonjs",
-  "scripts": {
-    "start": "node server.js"
-  },
+  "scripts": { "start": "node server.js" },
   "dependencies": {
     "@whiskeysockets/baileys": "6.7.24",
     "express": "^4.21.2",
