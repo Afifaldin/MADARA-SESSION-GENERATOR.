@@ -1,4 +1,5 @@
 
+
 'use strict';
 
 const fs = require('fs');
@@ -30,8 +31,9 @@ const PAIR_DELAY = Math.max(
 const jobs = new Map();
 const activeNumbers = new Map();
 
+// تفعيل السجل التفصيلي
 const logger = pino({
-  level: process.env.LOG_LEVEL || 'silent'
+  level: process.env.LOG_LEVEL || 'info'
 });
 
 // ==============================
@@ -159,7 +161,12 @@ async function destroyJob(j, reason) {
     if (j.sock) {
       j.sock.end(undefined);
     }
-  } catch {}
+  } catch (e) {
+    logger.error(
+      { err: e, jobId: j.id },
+      'Socket cleanup failed'
+    );
+  }
 
   try {
     if (j.dir && fs.existsSync(j.dir)) {
@@ -259,12 +266,11 @@ async function createJob(mode, rawNumber) {
     job.authState = authState;
 
     // ==========================
-    // WhatsApp socket
+    // WhatsApp Socket
     // ==========================
 
     const sock = makeWASocket({
       auth: authState.state,
-
       logger,
 
       printQRInTerminal: false,
@@ -284,14 +290,14 @@ async function createJob(mode, rawNumber) {
 
     job.sock = sock;
 
-    // Save updated credentials
+    // حفظ تحديثات بيانات المصادقة
     sock.ev.on(
       'creds.update',
       authState.saveCreds
     );
 
     // ==========================
-    // Pairing code
+    // Pairing Code
     // ==========================
 
     let pairingRequested = false;
@@ -308,6 +314,11 @@ async function createJob(mode, rawNumber) {
 
       pairingRequested = true;
 
+      logger.info(
+        { jobId: job.id },
+        'Requesting WhatsApp pairing code'
+      );
+
       try {
         const code = await sock.requestPairingCode(number);
 
@@ -321,7 +332,7 @@ async function createJob(mode, rawNumber) {
 
         logger.info(
           { jobId: job.id },
-          'Pairing code generated'
+          'Pairing code generated successfully'
         );
 
       } catch (e) {
@@ -334,14 +345,19 @@ async function createJob(mode, rawNumber) {
           'تعذر طلب رمز الربط. حاول مرة أخرى بعد قليل.';
 
         logger.error(
-          { err: e, jobId: job.id },
+          {
+            jobId: job.id,
+            message: e?.message,
+            stack: e?.stack,
+            output: e?.output
+          },
           'Pairing code request failed'
         );
       }
     }
 
     // ==========================
-    // Connection events
+    // Connection Events
     // ==========================
 
     sock.ev.on('connection.update', async (update) => {
@@ -357,6 +373,11 @@ async function createJob(mode, rawNumber) {
             job.error = null;
           }
 
+          logger.info(
+            { jobId: job.id },
+            'QR code generated'
+          );
+
         } catch (e) {
           if (!job.closed) {
             job.status = 'error';
@@ -364,7 +385,11 @@ async function createJob(mode, rawNumber) {
           }
 
           logger.error(
-            { err: e, jobId: job.id },
+            {
+              jobId: job.id,
+              message: e?.message,
+              stack: e?.stack
+            },
             'QR generation failed'
           );
         }
@@ -381,7 +406,11 @@ async function createJob(mode, rawNumber) {
 
             requestCodeOnce().catch((e) => {
               logger.error(
-                { err: e, jobId: job.id },
+                {
+                  jobId: job.id,
+                  message: e?.message,
+                  stack: e?.stack
+                },
                 'Pair code task failed'
               );
             });
@@ -403,7 +432,7 @@ async function createJob(mode, rawNumber) {
 
         logger.info(
           { jobId: job.id },
-          'WhatsApp connection opened'
+          'WhatsApp connection opened successfully'
         );
       }
 
@@ -412,8 +441,20 @@ async function createJob(mode, rawNumber) {
         clearTimeout(job.pairTimer);
         job.pairTimer = null;
 
+        const disconnectError =
+          update.lastDisconnect?.error;
+
         const disconnectCode =
-          update.lastDisconnect?.error?.output?.statusCode;
+          disconnectError?.output?.statusCode;
+
+        const disconnectMessage =
+          disconnectError?.message;
+
+        const disconnectStack =
+          disconnectError?.stack;
+
+        const disconnectOutput =
+          disconnectError?.output;
 
         if (!job.closed && job.status !== 'paired') {
           job.status = 'error';
@@ -431,19 +472,29 @@ async function createJob(mode, rawNumber) {
           }
         }
 
+        // سجل تفاصيل الانقطاع في Render
         logger.error(
           {
             jobId: job.id,
-            disconnectCode
+            disconnectCode,
+            error: disconnectMessage,
+            stack: disconnectStack,
+            output: disconnectOutput,
+            disconnectReason:
+              disconnectError?.name
           },
           'WhatsApp connection closed'
         );
       }
     });
 
-    // ==========================
-    // Return job
-    // ==========================
+    logger.info(
+      {
+        jobId: job.id,
+        mode
+      },
+      'WhatsApp session job created'
+    );
 
     return publicJob(job);
 
@@ -451,7 +502,11 @@ async function createJob(mode, rawNumber) {
     await destroyJob(job, 'failed');
 
     logger.error(
-      { err: e },
+      {
+        message: e?.message,
+        stack: e?.stack,
+        output: e?.output
+      },
       'Failed to create WhatsApp session'
     );
 
